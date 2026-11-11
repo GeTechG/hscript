@@ -1,0 +1,7 @@
+schema: spec-driven
+
+context: |
+  hscript: the parser and interpreter of a subset of Haxe (Haxe Foundation), maintained as an independent
+  fork of HaxeFoundation/hscript, branch master. Its own rules live in AGENTS.md; its own specs live in
+  openspec/specs. Consumers pin it by commit. Every commit is either code or infrastructure, never both
+  (see openspec/specs/commit-kinds).
