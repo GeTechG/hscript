@@ -1,2 +1,6 @@
 /hscript.swf
 /release.zip
+# tools/setup.sh
+.serena/
+.haxe
+.ast-grep/
