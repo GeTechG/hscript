@@ -1,0 +1,16 @@
+# Infrastructure paths: files that do not exist upstream (HaxeFoundation/hscript, branch master).
+# One path per line; a trailing / matches a directory prefix. Everything else is code.
+# A commit touches code or infrastructure, never both (see AGENTS.md).
+AGENTS.md
+openspec/
+.github/infra-paths
+.github/scripts/
+.github/workflows/ci.yml
+tools/
+test/
+.mcp.json
+.codex/
+sgconfig.yml
+.agents/
+.claude/
+skills-lock.json
