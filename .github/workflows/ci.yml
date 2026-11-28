@@ -41,4 +41,4 @@ jobs:
           git clone --depth 1 https://github.com/GeTechG/hashlink.git "$RUNNER_TEMP/hashlink"
           make -C "$RUNNER_TEMP/hashlink" hl
       - name: Tests
-        run: HL="$RUNNER_TEMP/hashlink/hl" test/run.sh
+        run: HL="$RUNNER_TEMP/hashlink/hl" HL_C_DIR="$RUNNER_TEMP/hashlink" test/run.sh
