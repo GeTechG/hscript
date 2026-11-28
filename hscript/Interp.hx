@@ -24,6 +24,67 @@ import haxe.PosInfos;
 import hscript.Expr;
 import haxe.Constraints.IMap;
 
+enum HostOperation {
+	Resolve(name:String);
+	WriteGlobal(name:String, value:Dynamic);
+	ReadField(receiver:Dynamic, name:String);
+	WriteField(receiver:Dynamic, name:String, value:Dynamic);
+	ReadIndex(receiver:Dynamic, index:Dynamic);
+	WriteIndex(receiver:Dynamic, index:Dynamic, value:Dynamic);
+	CallHost(receiver:Dynamic, callable:Dynamic, args:Array<Dynamic>);
+	Construct(name:String, args:Array<Dynamic>);
+	TypeCheck(value:Dynamic, type:Dynamic);
+	Iterate(value:Dynamic);
+	IterateKeyValue(value:Dynamic);
+}
+
+enum WorkKind {
+	Expression;
+	Loop;
+	Call;
+	Host;
+}
+
+class ExecutionLimit {
+	public var kind(default,null) : WorkKind;
+	public var depth(default,null) : Int;
+	public var expr(default,null) : Null<Expr>;
+
+	private function new(kind, depth, expr) {
+		this.kind = kind;
+		this.depth = depth;
+		this.expr = expr;
+	}
+}
+
+class ScriptException extends haxe.Exception {
+	public var value(default,null) : Dynamic;
+
+	public function new(value) {
+		super("Script threw a value");
+		this.value = value;
+	}
+}
+
+private class ScriptFunction {
+	public var owner(default,null) : Interp;
+	public var run(default,null) : Array<Dynamic> -> Dynamic;
+
+	public function new(owner, run) {
+		this.owner = owner;
+		this.run = run;
+	}
+}
+
+private class ScriptRange extends IntIterator {
+	public var owner(default,null) : Interp;
+
+	public function new(owner, min, max) {
+		super(min,max);
+		this.owner = owner;
+	}
+}
+
 private enum Stop {
 	SBreak;
 	SContinue;
@@ -33,6 +94,18 @@ private enum Stop {
 class Interp {
 
 	public var variables : Map<String,Dynamic>;
+	public var hostAccess : Null<HostOperation -> Dynamic>;
+	public var onWork : Null<(kind:WorkKind, depth:Int, site:Null<Expr>) -> Bool>;
+
+	var scriptGlobals : Map<String,Dynamic>;
+	#if js
+	var ownedFunctions : js.lib.WeakMap<ScriptFunction>;
+	var ownedRanges : js.lib.WeakMap<Bool>;
+	#end
+	var forwardedCallee : Dynamic;
+	var callDepth = 0;
+	var evaluating = false;
+	var workStop : Null<ExecutionLimit>;
 	var locals : Map<String,{ r : Dynamic }>;
 	var binops : Map<String, Expr -> Expr -> Dynamic >;
 
@@ -103,28 +176,32 @@ class Interp {
 	function initOps() {
 		var me = this;
 		binops = new Map();
-		binops.set("+",function(e1,e2) return me.expr(e1) + me.expr(e2));
-		binops.set("-",function(e1,e2) return me.expr(e1) - me.expr(e2));
-		binops.set("*",function(e1,e2) return me.expr(e1) * me.expr(e2));
-		binops.set("/",function(e1,e2) return me.expr(e1) / me.expr(e2));
-		binops.set("%",function(e1,e2) return me.expr(e1) % me.expr(e2));
-		binops.set("&",function(e1,e2) return me.expr(e1) & me.expr(e2));
-		binops.set("|",function(e1,e2) return me.expr(e1) | me.expr(e2));
-		binops.set("^",function(e1,e2) return me.expr(e1) ^ me.expr(e2));
-		binops.set("<<",function(e1,e2) return me.expr(e1) << me.expr(e2));
-		binops.set(">>",function(e1,e2) return me.expr(e1) >> me.expr(e2));
-		binops.set(">>>",function(e1,e2) return me.expr(e1) >>> me.expr(e2));
-		binops.set("==",function(e1,e2) return me.expr(e1) == me.expr(e2));
-		binops.set("!=",function(e1,e2) return me.expr(e1) != me.expr(e2));
-		binops.set(">=",function(e1,e2) return me.expr(e1) >= me.expr(e2));
-		binops.set("<=",function(e1,e2) return me.expr(e1) <= me.expr(e2));
-		binops.set(">",function(e1,e2) return me.expr(e1) > me.expr(e2));
-		binops.set("<",function(e1,e2) return me.expr(e1) < me.expr(e2));
-		binops.set("||",function(e1,e2) return me.expr(e1) == true || me.expr(e2) == true);
-		binops.set("&&",function(e1,e2) return me.expr(e1) == true && me.expr(e2) == true);
+		binops.set("+",function(e1,e2) return me.scalar(me.expr(e1)) + me.scalar(me.expr(e2)));
+		binops.set("-",function(e1,e2) return me.scalar(me.expr(e1)) - me.scalar(me.expr(e2)));
+		binops.set("*",function(e1,e2) return me.scalar(me.expr(e1)) * me.scalar(me.expr(e2)));
+		binops.set("/",function(e1,e2) return me.scalar(me.expr(e1)) / me.scalar(me.expr(e2)));
+		binops.set("%",function(e1,e2) return me.scalar(me.expr(e1)) % me.scalar(me.expr(e2)));
+		binops.set("&",function(e1,e2) return me.scalar(me.expr(e1)) & me.scalar(me.expr(e2)));
+		binops.set("|",function(e1,e2) return me.scalar(me.expr(e1)) | me.scalar(me.expr(e2)));
+		binops.set("^",function(e1,e2) return me.scalar(me.expr(e1)) ^ me.scalar(me.expr(e2)));
+		binops.set("<<",function(e1,e2) return me.scalar(me.expr(e1)) << me.scalar(me.expr(e2)));
+		binops.set(">>",function(e1,e2) return me.scalar(me.expr(e1)) >> me.scalar(me.expr(e2)));
+		binops.set(">>>",function(e1,e2) return me.scalar(me.expr(e1)) >>> me.scalar(me.expr(e2)));
+		binops.set("==",function(e1,e2) return me.equal(me.expr(e1),me.expr(e2)));
+		binops.set("!=",function(e1,e2) return !me.equal(me.expr(e1),me.expr(e2)));
+		binops.set(">=",function(e1,e2) return me.scalar(me.expr(e1)) >= me.scalar(me.expr(e2)));
+		binops.set("<=",function(e1,e2) return me.scalar(me.expr(e1)) <= me.scalar(me.expr(e2)));
+		binops.set(">",function(e1,e2) return me.scalar(me.expr(e1)) > me.scalar(me.expr(e2)));
+		binops.set("<",function(e1,e2) return me.scalar(me.expr(e1)) < me.scalar(me.expr(e2)));
+		binops.set("||",function(e1,e2) return me.equal(me.expr(e1),true) || me.equal(me.expr(e2),true));
+		binops.set("&&",function(e1,e2) return me.equal(me.expr(e1),true) && me.equal(me.expr(e2),true));
 		binops.set("=",assign);
-		binops.set("...",function(e1,e2) return new IntIterator(me.expr(e1),me.expr(e2)));
-		binops.set("is",function(e1,e2) return #if (haxe_ver >= 4.2) Std.isOfType #else Std.is #end (me.expr(e1), me.expr(e2)));
+		binops.set("...",function(e1,e2) {
+			var min = me.scalar(me.expr(e1));
+			var max = me.scalar(me.expr(e2));
+			return me.makeRange(min,max);
+		});
+		binops.set("is",function(e1,e2) return me.typeMatches(me.expr(e1),me.expr(e2)));
 		binops.set("??",function(e1,e2) {
 			var v1 : Dynamic = me.expr(e1);
 			return if( v1 != null ) v1 else me.expr(e2);
@@ -142,6 +219,39 @@ class Interp {
 		assignOp(">>>=",function(v1,v2) return v1 >>> v2);
 	}
 
+	inline function typeMatches( value : Dynamic, type : Dynamic ) : Bool {
+		return #if (haxe_ver >= 4.2) Std.isOfType #else Std.is #end (value,type);
+	}
+
+	inline function equal( a : Dynamic, b : Dynamic ) : Bool {
+		#if js
+		if( hostAccess != null ) return js.Syntax.strictEq(a,b);
+		#elseif hl
+		if( hostAccess != null && a != null && b != null ) {
+			// HashLink dynamic equality can call a class's __compare method.
+			if( (a is String) && (b is String) || (a is Float) && (b is Float) || (a is Bool) && (b is Bool) )
+				return a == b;
+			return hl.Api.comparePointer(a,b) == 0;
+		}
+		#end
+		return a == b;
+	}
+
+	inline function scalar( v : Dynamic ) : Dynamic {
+		if( hostAccess != null && v != null ) {
+			#if js
+			switch( js.Syntax.typeof(v) ) {
+			case "number", "string", "boolean":
+			default: error(ECustom("Expected a scalar operand"));
+			}
+			#else
+			if( !(v is Float) && !(v is String) && !(v is Bool) )
+				error(ECustom("Expected a scalar operand"));
+			#end
+		}
+		return v;
+	}
+
 	function setVar( name : String, v : Dynamic ) {
 		variables.set(name, v);
 		return v;
@@ -153,20 +263,15 @@ class Interp {
 		case EIdent(id):
 			var l = locals.get(id);
 			if( l == null )
-				setVar(id,v)
+				writeGlobal(id,v,e1)
 			else
 				l.r = v;
 		case EField(e,f):
-			v = set(expr(e),f,v);
+			v = writeField(expr(e),f,v,e1);
 		case EArray(e, index):
 			var arr:Dynamic = expr(e);
 			var index:Dynamic = expr(index);
-			if (isMap(arr)) {
-				setMapValue(arr, index, v);
-			}
-			else {
-				arr[index] = v;
-			}
+			writeIndex(arr,index,v,e1);
 
 		default:
 			error(EInvalidOp("="));
@@ -184,26 +289,20 @@ class Interp {
 		switch( Tools.expr(e1) ) {
 		case EIdent(id):
 			var l = locals.get(id);
-			v = fop(expr(e1),expr(e2));
+			v = fop(scalar(expr(e1)),scalar(expr(e2)));
 			if( l == null )
-				setVar(id,v)
+				writeGlobal(id,v,e1)
 			else
 				l.r = v;
 		case EField(e,f):
 			var obj = expr(e);
-			v = fop(get(obj,f),expr(e2));
-			v = set(obj,f,v);
+			v = fop(scalar(readField(obj,f,e1)),scalar(expr(e2)));
+			v = writeField(obj,f,v,e1);
 		case EArray(e, index):
 			var arr:Dynamic = expr(e);
 			var index:Dynamic = expr(index);
-			if (isMap(arr)) {
-				v = fop(getMapValue(arr, index), expr(e2));
-				setMapValue(arr, index, v);
-			}
-			else {
-				v = fop(arr[index],expr(e2));
-				arr[index] = v;
-			}
+			v = fop(scalar(readIndex(arr,index,e1)),scalar(expr(e2)));
+			writeIndex(arr,index,v,e1);
 		default:
 			return error(EInvalidOp(op));
 		}
@@ -211,6 +310,7 @@ class Interp {
 	}
 
 	function increment( e : Expr, prefix : Bool, delta : Int ) : Dynamic {
+		var site = e;
 		#if hscriptPos
 		curExpr = e;
 		var e = e.e;
@@ -218,55 +318,112 @@ class Interp {
 		switch(e) {
 		case EIdent(id):
 			var l = locals.get(id);
-			var v : Dynamic = (l == null) ? resolve(id) : l.r;
+			var v : Dynamic = scalar(l == null ? lookup(id,site) : l.r);
 			if( prefix ) {
 				v += delta;
-				if( l == null ) setVar(id,v) else l.r = v;
+				if( l == null ) writeGlobal(id,v,site) else l.r = v;
 			} else
-				if( l == null ) setVar(id,v + delta) else l.r = v + delta;
+				if( l == null ) writeGlobal(id,v + delta,site) else l.r = v + delta;
 			return v;
 		case EField(e,f):
 			var obj = expr(e);
-			var v : Dynamic = get(obj,f);
+			var v : Dynamic = scalar(readField(obj,f,site));
 			if( prefix ) {
 				v += delta;
-				set(obj,f,v);
+				writeField(obj,f,v,site);
 			} else
-				set(obj,f,v + delta);
+				writeField(obj,f,v + delta,site);
 			return v;
 		case EArray(e, index):
 			var arr:Dynamic = expr(e);
 			var index:Dynamic = expr(index);
-			if (isMap(arr)) {
-				var v = getMapValue(arr, index);
-				if (prefix) {
-					v += delta;
-					setMapValue(arr, index, v);
-				}
-				else {
-					setMapValue(arr, index, v + delta);
-				}
-				return v;
-			}
-			else {
-				var v = arr[index];
-				if( prefix ) {
-					v += delta;
-					arr[index] = v;
-				} else
-					arr[index] = v + delta;
-				return v;
-			}
+			var v = scalar(readIndex(arr,index,site));
+			if( prefix ) {
+				v += delta;
+				writeIndex(arr,index,v,site);
+			} else
+				writeIndex(arr,index,v + delta,site);
+			return v;
 		default:
 			return error(EInvalidOp((delta > 0)?"++":"--"));
 		}
 	}
 
 	public function execute( expr : Expr ) : Dynamic {
+		if( evaluating ) throw "Cannot call execute during evaluation";
 		depth = 0;
 		locals = new Map();
 		declared = new Array();
-		return exprReturn(expr);
+		if( hostAccess == null && onWork == null )
+			return exprReturn(expr);
+		inTry = false;
+		returnValue = null;
+		return evaluate(() -> exprReturn(expr));
+	}
+
+	public function invoke( f : Dynamic, args : Array<Dynamic> ) : Dynamic {
+		if( evaluating )
+			return invokeValue(null,f,args,null);
+		return evaluate(() -> invokeValue(null,f,args,null));
+	}
+
+	function evaluate( run : Void -> Dynamic ) : Dynamic {
+		var oldDecl = declared.length;
+		evaluating = true;
+		workStop = null;
+		try {
+			var result = run();
+			checkStopped();
+			evaluating = false;
+			return result;
+		} catch( err : Dynamic ) {
+			restore(oldDecl);
+			evaluating = false;
+			var stop = workStop;
+			workStop = null;
+			if( stop != null ) throw stop;
+			throw err;
+		}
+	}
+
+	inline function checkStopped() {
+		if( workStop != null ) throw workStop;
+	}
+
+	function charge( kind : WorkKind, site : Null<Expr> ) {
+		checkStopped();
+		if( onWork != null ) {
+			var level = kind == Call ? callDepth + 1 : callDepth;
+			var allowed = onWork(kind,level,site);
+			checkStopped();
+			if( !allowed ) {
+				#if hscriptPos
+				if( site != null ) curExpr = site;
+				#end
+				workStop = @:privateAccess new ExecutionLimit(kind,level,site);
+				throw workStop;
+			}
+		}
+	}
+
+	function callFrame( run : Void -> Dynamic, site : Null<Expr> ) : Dynamic {
+		charge(Call,site);
+		callDepth++;
+		try {
+			var result = run();
+			callDepth--;
+			return result;
+		} catch( err : Dynamic ) {
+			callDepth--;
+			throw err;
+		}
+	}
+
+	inline function hostOperation( op : HostOperation, site : Null<Expr> ) : Dynamic {
+		charge(Host,site);
+		var result = hostAccess(op);
+		checkStopped();
+		return result;
 	}
 
 	function exprReturn(e) : Dynamic {
@@ -321,6 +478,14 @@ class Interp {
 	}
 
 	public function expr( e : Expr ) : Dynamic {
+		if( !evaluating && (hostAccess != null || onWork != null) )
+			return evaluate(() -> evaluateExpr(e));
+		return evaluateExpr(e);
+	}
+
+	function evaluateExpr( e : Expr ) : Dynamic {
+		var site = e;
+		charge(Expression,site);
 		#if hscriptPos
 		curExpr = e;
 		var e = e.e;
@@ -336,7 +501,7 @@ class Interp {
 			var l = locals.get(id);
 			if( l != null )
 				return l.r;
-			return resolve(id);
+			return lookup(id,site);
 		case EVar(n,_,e):
 			declared.push({ n : n, old : locals.get(n) });
 			locals.set(n,{ r : (e == null)?null:expr(e) });
@@ -351,23 +516,31 @@ class Interp {
 			restore(old);
 			return v;
 		case EField(e,f):
-			return get(expr(e),f);
+			return readField(expr(e),f,site);
 		case EBinop(op,e1,e2):
+			if( op == "is" && (hostAccess != null || onWork != null) ) {
+				var value = expr(e1);
+				var type = expr(e2);
+				if( hostAccess != null )
+					return hostOperation(TypeCheck(value,type),site);
+				charge(Host,site);
+				return typeMatches(value,type);
+			}
 			var fop = binops.get(op);
 			if( fop == null ) error(EInvalidOp(op));
 			return fop(e1,e2);
 		case EUnop(op,prefix,e):
 			switch(op) {
 			case "!":
-				return expr(e) != true;
+				return !equal(expr(e),true);
 			case "-":
-				return -expr(e);
+				return -scalar(expr(e));
 			case "++":
 				return increment(e,prefix,1);
 			case "--":
 				return increment(e,prefix,-1);
 			case "~":
-				return ~expr(e);
+				return ~scalar(expr(e));
 			default:
 				error(EInvalidOp(op));
 			}
@@ -380,20 +553,27 @@ class Interp {
 			case EField(e,f):
 				var obj = expr(e);
 				if( obj == null ) error(EInvalidAccess(f));
-				return fcall(obj,f,args);
+				if( hostAccess != null )
+					return invokeValue(obj,readField(obj,f,site),args,site);
+				if( onWork == null )
+					return fcall(obj,f,args);
+				return callFrame(() -> {
+					charge(Host,site);
+					return fcall(obj,f,args);
+				},site);
 			default:
-				return call(null,expr(e),args);
+				return invokeValue(null,expr(e),args,site);
 			}
 		case EIf(econd,e1,e2):
-			return if( expr(econd) == true ) expr(e1) else if( e2 == null ) null else expr(e2);
+			return if( equal(expr(econd),true) ) expr(e1) else if( e2 == null ) null else expr(e2);
 		case EWhile(econd,e):
-			whileLoop(econd,e);
+			whileLoop(econd,e,site);
 			return null;
 		case EDoWhile(econd,e):
-			doWhileLoop(econd,e);
+			doWhileLoop(econd,e,site);
 			return null;
 		case EFor(v,it,e):
-			forLoop(v,it,e);
+			forLoop(v,it,e,site);
 			return null;
 		case EForGen(it,e):
 			Tools.getKeyIterator(it, function(vk,vv,it) {
@@ -404,7 +584,7 @@ class Interp {
 					error(ECustom("Invalid for expression"));
 					return;
 				}
-				forKeyValueLoop(vk,vv,it,e);
+				forKeyValueLoop(vk,vv,it,e,site);
 			});
 			return null;
 		case EBreak:
@@ -452,7 +632,7 @@ class Interp {
 					me.locals.set(params[i].name,{ r : args[i] });
 				var r = null;
 				var oldDecl = declared.length;
-				if( inTry )
+				if( inTry || evaluating )
 					try {
 						r = me.exprReturn(fexpr);
 					} catch( e : Dynamic ) {
@@ -472,11 +652,16 @@ class Interp {
 				me.depth = depth;
 				return r;
 			};
-			var f = Reflect.makeVarArgs(f);
+			var f : Dynamic = makeScriptFunction(f);
 			if( name != null ) {
 				if( depth == 0 ) {
 					// global function
-					variables.set(name, f);
+					if( hostAccess == null )
+						variables.set(name,f);
+					else {
+						if( scriptGlobals == null ) scriptGlobals = new Map();
+						scriptGlobals.set(name,f);
+					}
 				} else {
 					// function-in-function is a local function
 					declared.push( { n : name, old : locals.get(name) } );
@@ -493,7 +678,7 @@ class Interp {
 				for( e in arr ) {
 					switch(Tools.expr(e)) {
 					case EBinop("=>", eKey, eValue):
-						keys.push(expr(eKey));
+						keys.push(scalar(expr(eKey)));
 						values.push(expr(eValue));
 					default:
 						#if hscriptPos
@@ -512,16 +697,24 @@ class Interp {
 		case EArray(e, index):
 			var arr:Dynamic = expr(e);
 			var index:Dynamic = expr(index);
-			if( isMap(arr) )
-				return getMapValue(arr, index);
-			return arr[index];
+			return readIndex(arr,index,site);
 		case ENew(cl,params):
 			var a = new Array();
 			for( e in params )
 				a.push(expr(e));
-			return cnew(cl,a);
+			if( hostAccess == null && onWork == null )
+				return cnew(cl,a);
+			return callFrame(() -> {
+				if( hostAccess != null )
+					return hostOperation(Construct(cl,a),site);
+				charge(Host,site);
+				return cnew(cl,a);
+			},site);
 		case EThrow(e):
-			throw expr(e);
+			var value = expr(e);
+			if( hostAccess != null )
+				throw new ScriptException(value);
+			throw value;
 		case ETry(e,n,_,ecatch):
 			var old = declared.length;
 			var oldTry = inTry;
@@ -538,9 +731,15 @@ class Interp {
 				// restore vars
 				restore(old);
 				inTry = oldTry;
+				checkStopped();
+				if( evaluating && (err is ExecutionLimit) ) {
+					workStop = cast err;
+					throw workStop;
+				}
 				// declare 'v'
 				declared.push({ n : n, old : locals.get(n) });
-				locals.set(n,{ r : err });
+				var value = hostAccess != null && (err is ScriptException) ? (cast err : ScriptException).value : err;
+				locals.set(n,{ r : value });
 				var v : Dynamic = expr(ecatch);
 				restore(old);
 				return v;
@@ -548,16 +747,16 @@ class Interp {
 		case EObject(fl):
 			var o = {};
 			for( f in fl )
-				set(o,f.name,expr(f.e));
+				writeField(o,f.name,expr(f.e),site);
 			return o;
 		case ETernary(econd,e1,e2):
-			return if( expr(econd) == true ) expr(e1) else expr(e2);
+			return if( equal(expr(econd),true) ) expr(e1) else expr(e2);
 		case ESwitch(e, cases, def):
 			var val : Dynamic = expr(e);
 			var match = false;
 			for( c in cases ) {
 				for( v in c.values )
-					if( expr(v) == val ) {
+					if( equal(expr(v),val) ) {
 						match = true;
 						break;
 					}
@@ -581,19 +780,21 @@ class Interp {
 		return expr(e);
 	}
 
-	function doWhileLoop(econd,e) {
+	function doWhileLoop(econd,e,site) {
 		var old = declared.length;
 		do {
+			charge(Loop,site);
 			if( !loopRun(() -> expr(e)) )
 				break;
 		}
-		while( expr(econd) == true );
+		while( equal(expr(econd),true) );
 		restore(old);
 	}
 
-	function whileLoop(econd,e) {
+	function whileLoop(econd,e,site) {
 		var old = declared.length;
-		while( expr(econd) == true ) {
+		while( equal(expr(econd),true) ) {
+			charge(Loop,site);
 			if( !loopRun(() -> expr(e)) )
 				break;
 		}
@@ -608,7 +809,10 @@ class Interp {
 		if( v.iterator != null ) v = v.iterator();
 		#else
 		#if (cpp) if ( v.iterator != null ) #end
-			try v = v.iterator() catch( e : Dynamic ) {};
+			try v = v.iterator() catch( e : Dynamic ) {
+				checkStopped();
+				if( e is ExecutionLimit ) throw e;
+			}
 		#end
 		if( v.hasNext == null || v.next == null ) error(EInvalidIterator(v));
 		return v;
@@ -621,17 +825,33 @@ class Interp {
 			return (v : Array<Dynamic>).keyValueIterator();
 		if( v.keyValueIterator != null ) v = v.keyValueIterator();
 		#else
-		try v = v.keyValueIterator() catch( e : Dynamic ) {};
+		try v = v.keyValueIterator() catch( e : Dynamic ) {
+			checkStopped();
+			if( e is ExecutionLimit ) throw e;
+		}
 		#end
 		if( v.hasNext == null || v.next == null ) error(EInvalidIterator(v));
 		return v;
 	}
 
-	function forLoop(n,it,e) {
+	function forLoop(n,it,e,site) {
 		var old = declared.length;
 		declared.push({ n : n, old : locals.get(n) });
-		var it = makeIterator(expr(it));
-		while( it.hasNext() ) {
+		var value : Dynamic = expr(it);
+		var nativeRange = hostAccess != null && ownsRange(value);
+		var it : Iterator<Dynamic>;
+		if( hostAccess == null ) {
+			charge(Host,site);
+			it = makeIterator(value);
+		} else if( nativeRange )
+			it = rangeIterator(cast value);
+		else
+			it = hostOperation(Iterate(value),site);
+		while( true ) {
+			if( !nativeRange ) charge(Host,site);
+			if( !it.hasNext() ) break;
+			charge(Loop,site);
+			if( !nativeRange ) charge(Host,site);
 			locals.set(n,{ r : it.next() });
 			if( !loopRun(() -> expr(e)) )
 				break;
@@ -639,12 +859,23 @@ class Interp {
 		restore(old);
 	}
 
-	function forKeyValueLoop(vk,vv,it,e) {
+	function forKeyValueLoop(vk,vv,it,e,site) {
 		var old = declared.length;
 		declared.push({ n : vk, old : locals.get(vk) });
 		declared.push({ n : vv, old : locals.get(vv) });
-		var it = makeKeyValueIterator(expr(it));
-		while( it.hasNext() ) {
+		var value : Dynamic = expr(it);
+		var it : KeyValueIterator<Dynamic,Dynamic>;
+		if( hostAccess != null )
+			it = hostOperation(IterateKeyValue(value),site);
+		else {
+			charge(Host,site);
+			it = makeKeyValueIterator(value);
+		}
+		while( true ) {
+			charge(Host,site);
+			if( !it.hasNext() ) break;
+			charge(Loop,site);
+			charge(Host,site);
 			var v = it.next();
 			locals.set(vk,{ r : v.key });
 			locals.set(vv,{ r : v.value });
@@ -737,6 +968,149 @@ class Interp {
 		return null;
 	}
 
+	function lookup( name : String, site : Expr ) : Dynamic {
+		if( hostAccess != null ) {
+			switch( name ) {
+			case "true": return true;
+			case "false": return false;
+			case "null": return null;
+			default:
+			}
+			if( scriptGlobals != null && scriptGlobals.exists(name) )
+				return scriptGlobals.get(name);
+			return hostOperation(Resolve(name),site);
+		}
+		charge(Host,site);
+		return resolve(name);
+	}
+
+	function writeGlobal( name : String, value : Dynamic, site : Expr ) : Dynamic {
+		if( hostAccess != null ) {
+			if( scriptGlobals != null && scriptGlobals.exists(name) )
+				scriptGlobals.set(name,value);
+			else
+				hostOperation(WriteGlobal(name,value),site);
+			return value;
+		}
+		charge(Host,site);
+		return setVar(name,value);
+	}
+
+	inline function readField( o : Dynamic, f : String, site : Expr ) : Dynamic {
+		if( hostAccess != null ) return hostOperation(ReadField(o,f),site);
+		charge(Host,site);
+		return get(o,f);
+	}
+
+	inline function writeField( o : Dynamic, f : String, v : Dynamic, site : Expr ) : Dynamic {
+		if( hostAccess != null ) {
+			hostOperation(WriteField(o,f,v),site);
+			return v;
+		}
+		charge(Host,site);
+		return set(o,f,v);
+	}
+
+	inline function readIndex( o : Dynamic, i : Dynamic, site : Expr ) : Dynamic {
+		if( hostAccess != null ) return hostOperation(ReadIndex(o,i),site);
+		charge(Host,site);
+		return isMap(o) ? getMapValue(o,i) : o[i];
+	}
+
+	inline function writeIndex( o : Dynamic, i : Dynamic, v : Dynamic, site : Expr ) {
+		if( hostAccess != null )
+			hostOperation(WriteIndex(o,i,v),site);
+		else {
+			charge(Host,site);
+			if( isMap(o) ) setMapValue(o,i,v) else o[i] = v;
+		}
+	}
+
+	function invokeValue( o : Dynamic, f : Dynamic, args : Array<Dynamic>, site : Null<Expr> ) : Dynamic {
+		if( hostAccess == null && onWork == null )
+			return call(o,f,args);
+		return callFrame(() -> {
+			if( hostAccess != null ) {
+				var script = ownedFunction(f);
+				return script == null ? hostOperation(CallHost(o,f,args),site) : script.run(args);
+			}
+			charge(Host,site);
+			return forwardCall(o,f,args);
+		},site);
+	}
+
+	function makeScriptFunction( body : Array<Dynamic> -> Dynamic ) : Dynamic {
+		if( hostAccess != null ) {
+			var script = new ScriptFunction(this,body);
+			#if js
+			if( ownedFunctions == null ) ownedFunctions = new js.lib.WeakMap();
+			ownedFunctions.set(script,script);
+			#end
+			return script;
+		}
+		if( onWork == null ) return Reflect.makeVarArgs(body);
+
+		var callable : Dynamic = null;
+		callable = Reflect.makeVarArgs(function(args) {
+			if( onWork == null ) return body(args);
+			if( forwardedCallee != null && Reflect.compareMethods(forwardedCallee,callable) ) {
+				// The interpreter already charged the frame for this call.
+				forwardedCallee = null;
+				return body(args);
+			}
+			var run = () -> callFrame(() -> body(args),null);
+			return evaluating ? run() : evaluate(run);
+		});
+		return callable;
+	}
+
+	function ownedFunction( value : Dynamic ) : Null<ScriptFunction> {
+		#if js
+		return ownedFunctions == null ? null : ownedFunctions.get(value);
+		#else
+		if( value is ScriptFunction ) {
+			var script : ScriptFunction = cast value;
+			if( script.owner == this ) return script;
+		}
+		return null;
+		#end
+	}
+
+	function forwardCall( o : Dynamic, f : Dynamic, args : Array<Dynamic> ) : Dynamic {
+		var previous = forwardedCallee;
+		forwardedCallee = f;
+		try {
+			var result = call(o,f,args);
+			forwardedCallee = previous;
+			return result;
+		} catch( err : Dynamic ) {
+			forwardedCallee = previous;
+			throw err;
+		}
+	}
+
+	function makeRange( min : Int, max : Int ) : IntIterator {
+		if( hostAccess == null ) return new IntIterator(min,max);
+		var range = new ScriptRange(this,min,max);
+		#if js
+		if( ownedRanges == null ) ownedRanges = new js.lib.WeakMap();
+		ownedRanges.set(range,true);
+		#end
+		return range;
+	}
+
+	function ownsRange( value : Dynamic ) : Bool {
+		#if js
+		return ownedRanges != null && ownedRanges.has(value);
+		#else
+		return (value is ScriptRange) && (cast value : ScriptRange).owner == this;
+		#end
+	}
+
+	function rangeIterator( range : IntIterator ) : Iterator<Dynamic> {
+		return { hasNext : range.hasNext, next : range.next };
+	}
+
 	function get( o : Dynamic, f : String ) : Dynamic {
 		if ( o == null ) error(EInvalidAccess(f));
 		return {
@@ -745,6 +1119,8 @@ class Interp {
 				try {
 					Reflect.getProperty(o, f);
 				} catch (e:Dynamic) {
+					checkStopped();
+					if( e is ExecutionLimit ) throw e;
 					Reflect.field(o, f);
 				}
 			#else
@@ -760,7 +1136,10 @@ class Interp {
 	}
 
 	function fcall( o : Dynamic, f : String, args : Array<Dynamic> ) : Dynamic {
-		return call(o, get(o, f), args);
+		var callable = get(o,f);
+		if( onWork == null ) return call(o,callable,args);
+		checkStopped();
+		return forwardCall(o,callable,args);
 	}
 
 	function call( o : Dynamic, f : Dynamic, args : Array<Dynamic> ) : Dynamic {
