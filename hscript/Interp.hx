@@ -130,7 +130,7 @@ class Interp {
 	}
 
 	#if js
-	static var ABS_CACHE = new Map();
+	static var ABS_CACHE = new Map<String,Dynamic>();
 	#end
 	function resolveType( path : String ) : Dynamic {
 		#if js
@@ -284,7 +284,7 @@ class Interp {
 		binops.set(op,function(e1,e2) return me.evalAssignOp(op,fop,e1,e2));
 	}
 
-	function evalAssignOp(op,fop,e1,e2) : Dynamic {
+	function evalAssignOp(op,fop:Dynamic->Dynamic->Dynamic,e1,e2) : Dynamic {
 		var v;
 		switch( Tools.expr(e1) ) {
 		case EIdent(id):
@@ -776,7 +776,7 @@ class Interp {
 		return null;
 	}
 
-	function exprMeta(meta,args,e) : Dynamic {
+	function exprMeta(meta:String,args:Array<Expr>,e) : Dynamic {
 		return expr(e);
 	}
 
